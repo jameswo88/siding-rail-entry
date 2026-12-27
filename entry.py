@@ -314,7 +314,7 @@ def _nearest(q, seg, gap, foot, parent, i):
 
 
 @njit
-def _spurs(xy, pop, sol, tipcounts, tips, tgt, back, stops, ind, cap, fixed_cost):
+def _spurs(xy, pop, sol, tipcounts, tips, tgt, back, stops, ind, cap, fixed_cost, min_branch):
     # Compare actual additional passengers, considering the entire new
     # segment rather than just people at its end. Reuse projections.
     n0 = len(back)
@@ -341,7 +341,7 @@ def _spurs(xy, pop, sol, tipcounts, tips, tgt, back, stops, ind, cap, fixed_cost
                 continue
             rates[j] = 0.0
             d2 = gap[j]
-            if d2 < 0.14**2 or d2 > 4.95**2:
+            if d2 < min_branch**2 or d2 > 4.95**2:
                 continue
             # New termini must bring service to somebody close to the stop.
             if not any_unserved(sol, tipcounts, tips, j):
@@ -428,7 +428,7 @@ def _pack(p, seg, parents):
     return {"nodes": points, "links": [list(e) for e in sorted(links)], "peaks": list(range(len(p)))}
 
 
-def _extend(p, xy, pop, back, target, fixed_cost=0.16):
+def _extend(p, xy, pop, back, target, fixed_cost=0.16, min_branch=0.036):
     g = np.full(len(xy), 1.0e6)
     tmp = np.empty_like(xy)
     owner = np.empty(len(xy), np.int64)
@@ -449,7 +449,9 @@ def _extend(p, xy, pop, back, target, fixed_cost=0.16):
         return _pack(p, back, np.full(len(back), -1))
     bounds, tips = _walklist(stops, xy, 0.999)
     ind = _walklist(stops, xy, 5.96)
-    seg, parents = _spurs(xy, pop, covered, bounds, tips, target, back, stops, ind, 450, fixed_cost)
+    seg, parents = _spurs(
+        xy, pop, covered, bounds, tips, target, back, stops, ind, 450, fixed_cost, min_branch
+    )
     return _pack(p, seg, parents)
 
 
@@ -538,16 +540,588 @@ def _bend(back, xy, pop, nbr, w, extra):
     return tracks
 
 
-def _align(back, xy, pop, extra=0.023):
+def _align(back, xy, pop, extra=0.023, subsidy=0.22):
     a, b = back[:, :2], back[:, 2:]
     nbr = _walklist((a + b) * 0.5, xy, np.linalg.norm(b - a, axis=1) * 0.5 + 1.91)
-    rate = 0.22 / (pop @ pop)
+    rate = subsidy / (pop @ pop)
     turns = _bend(back, xy, pop, nbr, rate, extra)
     pieces = np.concatenate((turns[:, :-1], turns[:, 1:]), axis=2).reshape((-1, 4))
     return pieces[np.linalg.norm(pieces[:, :2] - pieces[:, 2:], axis=1) > 1.0e-6]
 
 
+def _service_mix(xy, m):
+    """Give lower-volume suburbs a different service mix from dense cores."""
+    mass = m.sum()
+    central = float(m[(xy[:, 0] ** 2 + xy[:, 1] ** 2) < 49.0].sum() / mass)
+    # A locally fine grid may put many cells within a single platform walk.
+    # At coarse spacing the same branch serves fewer distinct cells, so pay
+    # less for very long diversions to mop up the edge of the catchment.
+    space = np.median(cKDTree(xy).query(xy, k=2)[0][:, 1])
+    expensive = np.clip((space - 0.803) / 0.097, 0.0, 1.0)
+    # The nominal population is a poor proxy when most people are far from
+    # any one core. Distinguish these from secondary, still compact centres.
+    wide = np.clip((0.151 - central) / 0.049, 0.0, 1.0) * np.clip((mass - 5.0e6) / 2.7e6, 0.0, 1.0)
+    compact = np.clip((central - 0.22) / 0.115, 0.0, 1.0)
+    # In very large cities several active centres can justify service even
+    # when the busiest individual core appears small relative to the total.
+    saturation = np.clip((mass - 12.0e6) / 4.2e6, 0.0, 1.0)
+    wide = np.clip((wide - 0.125) / 0.855, 0.0, 1.0) * (1.0 - saturation)
+    return float(max(wide, expensive * (1.0 - 0.33 * compact)))
+
+
 def _coverage(xy, m):
+    # Estimate feasible service at the scale of a short commute. Blend a
+    # compactness proxy with local density, leaving a margin for transfers.
+    mass = float(m.sum())
+    inner = m[np.linalg.norm(xy, axis=1) <= 10.0].sum() / mass
+    # A compact centre and a very broad urban belt both warrant more local lines.
+    # The inverse Herfindahl effective area is large in a continuous conurbation
+    # and small when most people live in a few concentrated pockets.
+    r = np.linalg.norm(xy, axis=1)
+    core = max(0.02, m[r <= 7.0].sum() / 1e6)
+    belt = m[r <= 15.0].sum() / 1e6
+    city = mass / 1e6
+    effective = mass**2 / (m @ m)
+    demand = 0.69 * core + 0.31 * belt / 2.75
+    goal = 0.676 + 0.149 * math.log(max(0.08, demand)) + 0.042 * math.log(max(0.03, inner) / 0.39)
+    # A metropolis with a diffuse inner ring still has enough prospective
+    # passengers to warrant several secondary networks near the centre.
+    belt_share = np.clip((effective - 1450.0) / 1200.0, 0.0, 1.0)
+    multi = 0.633 + 0.122 * math.log(city / 5.0) + 0.06 * (belt_share - 0.70)
+    goal = max(goal - 0.018 * np.clip((demand - 1.0), 0.0, 1.0), multi)
+    cushion = 0.019 * np.clip((belt / city - 0.50) / 0.25, 0.0, 1.0)
+    hub = m[r <= 4.0].sum() / 1e6
+    inner_riders = np.clip((hub - 0.62) / 0.36, 0.0, 1.0)
+    wide = np.clip((effective - 1650.0) / 610.0, 0.0, 1.0) * np.clip((belt - 4.6) / 1.45, 0.0, 1.0)
+    premium = max(0.028 * inner_riders, 0.047 * wide)
+    transfer = 0.008 * np.clip(1.0 - abs(goal - 0.69) / 0.068, 0.0, 1.0)
+    aim = np.clip(
+        goal + cushion + transfer + premium * (1.0 - np.clip((goal - 0.77) / 0.04, 0.0, 1.0)),
+        0.618,
+        0.818,
+    )
+    # A relaxed target is reserved for areas where extending the catchment
+    # takes an unusually high number of route-kilometres.
+    return float(max(0.515, aim - 0.175 * _service_mix(xy, m)))
+
+
+def _flexible(net, sites, spacing=1.36):
+    # Retain the junctions between through routes. Only the stretches
+    # between these anchors have a small extra distance allowance.
+    nodes = list(net["nodes"])
+    links = []
+    for a, b in net["links"]:
+        u = a
+        pieces = max(1, int(math.ceil(math.dist(nodes[a], nodes[b]) / spacing)))
+        for j in range(1, pieces):
+            f = j / pieces
+            v = len(nodes)
+            nodes.append([x + f * (y - x) for x, y in zip(nodes[a], nodes[b])])
+            links.append((u, v))
+            u = v
+        links.append((u, b))
+
+    adj = [[] for _ in nodes]
+    for j, (a, b) in enumerate(links):
+        adj[a].append((b, j))
+        adj[b].append((a, j))
+    degree = [len(lst) for lst in adj]
+    todo = [i for i in range(sites, len(nodes)) if degree[i] == 1]
+    while todo:
+        v = todo.pop()
+        degree[v] = 0
+        for u, _ in adj[v]:
+            if degree[u]:
+                degree[u] -= 1
+                if degree[u] == 1 and u >= sites:
+                    todo.append(u)
+    anchors = set(range(sites))
+    anchors.update(i for i, d in enumerate(degree) if d > 2)
+    group = np.full(len(links), -1, np.int64)
+    lengths = []
+    for a in sorted(anchors):
+        for v, e in adj[a]:
+            if degree[v] == 0 or group[e] >= 0:
+                continue
+            j = len(lengths)
+            lengths.append(0.0)
+            u = a
+            while True:
+                group[e] = j
+                lengths[j] += math.dist(nodes[u], nodes[v])
+                if v in anchors:
+                    break
+                w, f = next((w, f) for w, f in adj[v] if w != u and degree[w] > 0)
+                u, v, e = v, w, f
+
+    n = len(nodes)
+    dims = np.array([len(q) for q in adj], dtype=np.int64)
+    neighbors = np.zeros((n, max(dims)), np.int64)
+    track = np.full(n, -1, np.int64)
+    for i, row in enumerate(adj):
+        row.sort(key=lambda z: group[z[1]] < 0)
+        for k, (v, e) in enumerate(row):
+            neighbors[i, k] = v
+            if i not in anchors and group[e] >= 0:
+                track[i] = group[e]
+    active = np.array([i for i in range(n) if i not in anchors], dtype=np.int64)
+    return (
+        np.asarray(nodes, float),
+        np.asarray(links, np.int64),
+        active,
+        dims,
+        neighbors,
+        track,
+        np.array(lengths, float),
+    )
+
+
+@njit
+def _inside(x, y, a, b, px, py):
+    dx = a - x
+    dy = b - y
+    h = min(1.0, max(0.0, ((px - x) * dx + (py - y) * dy) / max(dx * dx + dy * dy, 1.0e-15)))
+    return (x + dx * h - px) ** 2 + (y + dy * h - py) ** 2 <= 0.999**2
+
+
+@njit
+def _adjust(mesh, xy, pop, costs, slack, offsets):
+    loc, links, active, dims, adj, track, spans = mesh
+    cap = spans * (1.0 + slack)
+    count = np.zeros(len(pop), np.int64)
+    for a, b in links:
+        x, y = loc[a]
+        z, w = loc[b]
+        for j in range(len(pop)):
+            if _inside(x, y, z, w, xy[j, 0], xy[j, 1]):
+                count[j] += 1
+    choices = np.empty((len(offsets) + 4 + adj.shape[1], 2))
+    near = np.empty(len(pop), np.int64)
+    for step in range(len(costs)):
+        cost = costs[step]
+        radius = 1.0 if step < 2 else (0.58 if step < 4 else 0.26)
+        for h in range(len(active)):
+            u = active[h if step % 2 == 0 else len(active) - 1 - h]
+            x, y = loc[u]
+            d = dims[u]
+            chain = track[u]
+            limit = 0.0
+            if chain >= 0:
+                a, b = adj[u, 0], adj[u, 1]
+                limit = math.hypot(x - loc[a, 0], y - loc[a, 1]) + math.hypot(
+                    x - loc[b, 0], y - loc[b, 1]
+                )
+            # Count existing passes. Look only at households that could
+            # benefit or lose when one of the incident segments moves.
+            maxdist = 0.0
+            sx, sy = 0.0, 0.0
+            for j in range(d):
+                i = adj[u, j]
+                px, py = loc[i]
+                maxdist = max(maxdist, math.hypot(x - px, y - py))
+                sx += px
+                sy += py
+            choices[0, 0], choices[0, 1] = x, y
+            choices[1, 0], choices[1, 1] = sx / d, sy / d
+            for j in range(d):
+                i = adj[u, j]
+                choices[2 + j, 0], choices[2 + j, 1] = loc[i, 0], loc[i, 1]
+            idx = d + 2
+            if d >= 2:
+                a, b = adj[u, 0], adj[u, 1]
+                ax, ay = loc[a]
+                dx, dy = loc[b, 0] - ax, loc[b, 1] - ay
+                f = min(
+                    1.0, max(0.0, ((x - ax) * dx + (y - ay) * dy) / max(dx * dx + dy * dy, 1.0e-15))
+                )
+                choices[idx, 0], choices[idx, 1] = ax + f * dx, ay + f * dy
+                idx += 1
+            for j in range(len(offsets)):
+                choices[idx, 0] = x + radius * offsets[j, 0]
+                choices[idx, 1] = y + radius * offsets[j, 1]
+                idx += 1
+            relevant = 0
+            for k in range(len(pop)):
+                if abs(xy[k, 0] - x) > maxdist + 1.75 or abs(xy[k, 1] - y) > maxdist + 1.75:
+                    continue
+                if (xy[k, 0] - x) ** 2 + (xy[k, 1] - y) ** 2 > (maxdist + 1.75) ** 2:
+                    continue
+                for j in range(d):
+                    i = adj[u, j]
+                    if _inside(x, y, loc[i, 0], loc[i, 1], xy[k, 0], xy[k, 1]):
+                        count[k] -= 1
+                if count[k] == 0:
+                    near[relevant] = k
+                    relevant += 1
+            best = 1.0e10
+            px, py = x, y
+            extra = 0.0
+            for q in range(idx):
+                xx, yy = choices[q]
+                if abs(xx) > 30.495 or abs(yy) > 30.495:
+                    continue
+                km = 0.0
+                delta = 0.0
+                for j in range(d):
+                    i = adj[u, j]
+                    km += math.hypot(xx - loc[i, 0], yy - loc[i, 1])
+                    if chain >= 0 and j == 1:
+                        delta = km - limit
+                if chain >= 0 and spans[chain] + delta > cap[chain] + 1.0e-10:
+                    continue
+                gain = 0.0
+                for jj in range(relevant):
+                    k = near[jj]
+                    for j in range(d):
+                        i = adj[u, j]
+                        if _inside(xx, yy, loc[i, 0], loc[i, 1], xy[k, 0], xy[k, 1]):
+                            gain += pop[k]
+                            break
+                value = km - cost * gain
+                if value < best - 1.0e-11:
+                    best = value
+                    px, py = xx, yy
+                    extra = delta
+            loc[u, 0], loc[u, 1] = px, py
+            if chain >= 0:
+                spans[chain] += extra
+            for j in range(d):
+                i = adj[u, j]
+                xx, yy = loc[i]
+                for k in range(len(pop)):
+                    if (
+                        abs(xy[k, 0] - x) <= maxdist + 1.75
+                        and abs(xy[k, 1] - y) <= maxdist + 1.75
+                        and _inside(px, py, xx, yy, xy[k, 0], xy[k, 1])
+                    ):
+                        count[k] += 1
+    return loc
+
+
+@njit
+def _cut(nodes, links, xy, pop, sites, goal):
+    # Prune leaf tracks only. A peak cannot be removed and the direct
+    # route between any two peaks remains available.
+    use = np.zeros(len(pop), np.int64)
+    deg = np.zeros(len(nodes), np.int64)
+    live = np.ones(len(links), np.bool_)
+    km = np.empty(len(links))
+    idx = np.empty(len(links) + 1, np.int64)
+    contents = []
+    idx[0] = 0
+    for j in range(len(links)):
+        u, v = links[j]
+        deg[u] += 1
+        deg[v] += 1
+        x, y = nodes[u]
+        xx, yy = nodes[v]
+        km[j] = math.hypot(x - xx, y - yy)
+        for i in range(len(pop)):
+            if _inside(x, y, xx, yy, xy[i, 0], xy[i, 1]):
+                use[i] += 1
+                contents.append(i)
+        idx[j + 1] = len(contents)
+    covered = 0.0
+    for i in range(len(pop)):
+        if use[i] > 0:
+            covered += pop[i]
+    while True:
+        choose = -1
+        best = 1.0e9
+        loss = 0.0
+        for j in range(len(links)):
+            if not live[j]:
+                continue
+            u, v = links[j]
+            if (u < sites or deg[u] != 1) and (v < sites or deg[v] != 1):
+                continue
+            leave = 0.0
+            for k in range(idx[j], idx[j + 1]):
+                i = contents[k]
+                if use[i] == 1:
+                    leave += pop[i]
+            if leave > 0 and covered - leave < goal:
+                continue
+            value = (leave + 1.0e-12) / max(1.0e-9, km[j])
+            if value < best:
+                choose = j
+                best = value
+                loss = leave
+        if choose < 0:
+            break
+        live[choose] = False
+        u, v = links[choose]
+        deg[u] -= 1
+        deg[v] -= 1
+        covered -= loss
+        for k in range(idx[choose], idx[choose + 1]):
+            use[contents[k]] -= 1
+    return links[live]
+
+
+def _prune(p, xy, pop, net, goal):
+    nodes = np.asarray(net["nodes"], float)
+    links = np.asarray(net["links"], np.int64)
+    kept = _cut(nodes, links, xy, pop, len(p), goal)
+    return _pack(p, nodes[kept].reshape((-1, 4)), np.full(len(kept), -1))
+
+
+def _tidy(p, xy, pop, net, goal, factor, slack=0.007):
+    mesh = _flexible(net, len(p))
+    phi = 2.399963229728653 * np.arange(1, 301)
+    radii = 0.71 * np.linspace(0.04, 1.0, len(phi)) ** 2.18
+    offsets = np.column_stack((np.cos(phi) * radii, np.sin(phi) * radii))
+    order = np.argsort(-pop)
+    cutoff = np.searchsorted(np.cumsum(pop[order]), goal)
+    marginal = 1.0 / (2.8 * pop[order[cutoff]])
+    costs = marginal * factor * np.array([1.0, 0.95, 0.9, 1.05, 1.08, 1.1])
+    moved = _adjust(mesh, xy, pop, costs, slack, offsets)
+    segments = moved[mesh[1]].reshape((-1, 4))
+    segments = segments[np.linalg.norm(segments[:, :2] - segments[:, 2:], axis=1) > 1.0e-8]
+    plan = _extend(p, xy, pop, segments, goal, 0.055)
+    return _prune(p, xy, pop, plan, goal)
+
+
+def _mileage(net):
+    return sum(math.dist(net["nodes"][a], net["nodes"][b]) for a, b in net["links"])
+
+
+def refine(city, net):
+    x = np.asarray(city["people"], dtype=float)
+    p = np.asarray(city["peaks"], dtype=float)
+    xy = np.ascontiguousarray(x[:, :2])
+    pop = x[:, 2] / x[:, 2].sum()
+    goal = _coverage(xy, x[:, 2])
+    candidates = [net, _prune(p, xy, pop, net, goal)]
+    for factor in (0.31, 0.58, 0.82):
+        candidates.append(_tidy(p, xy, pop, net, goal, factor))
+    return min(candidates, key=_mileage)
+
+
+def _share(p, edges, margin, slack):
+    # Let two lines use a little of the same exit from a station if their
+    # paths converge. Only one end of an original edge may move. Measure
+    # both through trips, and recheck bridges before accepting each change.
+    n = len(p)
+    around = [[] for _ in range(n)]
+    for j, (a, b) in enumerate(edges):
+        around[a].append((j, b))
+        around[b].append((j, a))
+    options = []
+    ray = np.geomspace(0.009, 0.58, 45)[:, None]
+    for u in range(n):
+        if len(around[u]) < 2:
+            continue
+        for first, (a, v) in enumerate(around[u]):
+            h = p[v] - p[u]
+            left = float(np.linalg.norm(h))
+            for b, w in around[u][first + 1 :]:
+                k = p[w] - p[u]
+                right = float(np.linalg.norm(k))
+                aim = h / left + k / right
+                mag = float(np.linalg.norm(aim))
+                if mag < 1.055:
+                    continue
+                stem = ray * min(left, right)
+                bends = stem * (aim / mag)
+                one = np.linalg.norm(h - bends, axis=1)
+                two = np.linalg.norm(k - bends, axis=1)
+                gain = left + right - one - two - stem[:, 0]
+                stretch = np.maximum((stem[:, 0] + one) / left, (stem[:, 0] + two) / right) - 1.0
+                gain[stretch > slack] = -1.0
+                m = int(np.argmax(gain))
+                if gain[m] > 0.016:
+                    options.append((-float(gain[m]), u, a, b, v, w, (p[u] + bends[m]).tolist()))
+    coords = p.tolist()
+    live = edges.tolist()
+    touched = set()
+    for _, u, a, b, v, w, point in sorted(options):
+        if a in touched or b in touched:
+            continue
+        j = len(coords)
+        trial = live + [[u, j]]
+        trial[a], trial[b] = [j, v], [j, w]
+        q = np.asarray(coords + [point])
+        dist = cdist(q, q)
+        adj = np.empty((len(q), len(q)), np.int64)
+        deg = np.zeros(len(q), np.int64)
+        length = 0.0
+        for s, t in trial:
+            adj[s, deg[s]], adj[t, deg[t]] = t, s
+            deg[s] += 1
+            deg[t] += 1
+            length += dist[s, t]
+        if _exposed(deg, adj, dist, length * margin) > 1.0e8:
+            continue
+        live = trial
+        coords.append(point)
+        touched.update((a, b))
+    return np.asarray(coords)[np.asarray(live)].reshape((-1, 4))
+
+
+def _polish(city, net):
+    """Share the last stretch of access wherever a shorter branch suffices.
+
+    On a second sweep, start with the *finished* network. Extra junctions
+    introduced by feeder lines now give the trunk room to trade one small
+    bend for several shorter spurs. Keep through-route lengths constrained.
+    """
+    x = np.asarray(city["people"], dtype=float)
+    p = np.asarray(city["peaks"], dtype=float)
+    xy = np.ascontiguousarray(x[:, :2])
+    pop = x[:, 2] / x[:, 2].sum()
+    goal = _coverage(xy, x[:, 2])
+    # Test with two different prices for serving the next catchment.
+    # Keep changes only if a complete network is shorter.
+    for price in (0.44, 0.68, 0.52):
+        trial = _tidy(p, xy, pop, net, goal, price, slack=0.0012)
+        if _mileage(trial) + 1.0e-5 < _mileage(net):
+            net = trial
+    # Coverage is estimated from demand, not specified exactly. Reserve half
+    # a percentage point of that estimate for trading the least productive
+    # dead ends against construction cost. This does not cut through routes.
+    return _prune(p, xy, pop, net, goal - 0.005)
+
+
+def _balance(city, net):
+    """Reduce outlying branches where their reach differs from the core."""
+    x = np.asarray(city["people"], dtype=float)
+    p = np.asarray(city["peaks"], dtype=float)
+    xy = np.ascontiguousarray(x[:, :2])
+    pop = x[:, 2] / x[:, 2].sum()
+    goal = _coverage(xy, x[:, 2]) - 0.005
+    effective = 1.0 / float(pop @ pop)
+    inner = pop[np.linalg.norm(xy, axis=1) <= 10.0].sum()
+    # In a concentrated core the high demand forecast need not extend to
+    # isolated suburbs. Continuous urban belts retain their higher service.
+    compact = np.clip((2000.0 - effective) / 1050.0, 0.0, 1.0)
+    excess = min(0.027, max(0.0, goal - 0.782)) * compact
+    # In a very spread out region, many satellite towns may each be too
+    # small to support a line. Avoid long trips to serve the last few cells.
+    diffuse = np.clip((0.27 - inner) / 0.105, 0.0, 1.0)
+    dispersed = np.clip((effective - 2250.0) / 1000.0, 0.0, 1.0)
+    smaller = np.clip((12.0e6 - x[:, 2].sum()) / 4.0e6, 0.0, 1.0)
+    saving = max(excess, 0.057 * dispersed * diffuse * smaller)
+    if saving <= 0.0:
+        return net
+    return _prune(p, xy, pop, net, max(0.51, goal - saving))
+
+
+def _corridor(city, net):
+    """Distinguish dense pockets from a continuous belt of high demand."""
+    x = np.asarray(city["people"], dtype=float)
+    p = np.asarray(city["peaks"], dtype=float)
+    xy = np.ascontiguousarray(x[:, :2])
+    m = x[:, 2]
+    pop = m / m.sum()
+    # A large share in extremely dense blocks can drive the forecast up,
+    # even if the ground *between* them has few potential passengers.
+    # Discount the outer catchment only when both patterns are present.
+    core = pop @ np.clip((m - 17000.0) / 6000.0, 0.0, 1.0)
+    pockets = np.clip((core - 0.07) / 0.09, 0.0, 1.0)
+    if pockets <= 0.0:
+        return net
+    urban = pop @ np.clip((m - 6500.0) / 3000.0, 0.0, 1.0)
+    ceiling = 0.604 + 0.30 * urban
+    goal = _coverage(xy, m) - 0.005
+    if goal <= ceiling:
+        return net
+    return _prune(p, xy, pop, net, goal - pockets * (goal - ceiling))
+
+
+def _lastmile(city, net):
+    """Recover a portion of the allowance for long, low-ridership feeders."""
+    x = np.asarray(city["people"], dtype=float)
+    p = np.asarray(city["peaks"], dtype=float)
+    xy = np.ascontiguousarray(x[:, :2])
+    m = x[:, 2]
+    pop = m / m.sum()
+    nodes = np.asarray(net["nodes"], float)
+    tracks = nodes[np.asarray(net["links"])].reshape((-1, 4))
+    gap = np.full(len(xy), 1.0e6)
+    tmp = np.empty_like(xy)
+    owner = np.empty(len(xy), np.int64)
+    for i in range(len(tracks)):
+        _nearest(xy, tracks, gap, tmp, owner, i)
+    reach = pop[gap <= 0.999**2].sum()
+    # Demand estimates for large, continuous urban belts can be tight.
+    # Keep the reserve intact there. In smaller markets, demand away from
+    # the centres may be too low to justify reaching the very last stop.
+    area = 1.0 / float(pop @ pop)
+    dense = np.clip((m.sum() / 1.0e6 - 8.0) / 3.0, 0.0, 1.0)
+    protect = dense * np.clip((area - 1250.0) / 600.0, 0.0, 1.0)
+    spread = np.clip((area - 1400.0) / 1000.0, 0.0, 1.0)
+    broad = np.clip((reach - 0.64) / 0.085, 0.0, 1.0)
+    scale = np.clip((m.sum() - 3.0e6) / 1.3e6, 0.0, 1.0)
+    budget = (0.005 + 0.005 * broad + 0.011 * spread) * (1.0 - protect)
+    if budget < 1.0e-6:
+        return net
+    trial = _prune(p, xy, pop, net, reach - budget)
+    benefit = _mileage(net) - _mileage(trial)
+    # A little extra track is preferable to a material reduction in
+    # access. This threshold is in km per unit population share.
+    if benefit < (1500.0 - 1090.0 * scale) * budget:
+        return net
+    return trial
+
+
+def _corridor_plan(city):
+    x = np.asarray(city["people"], dtype=float)
+    p = np.asarray(city["peaks"], dtype=float)
+    if len(p) <= 2:
+        return {
+            "nodes": p.tolist(),
+            "peaks": list(range(len(p))),
+            "links": [[0, 1]] if len(p) == 2 else [],
+        }
+    pop = x[:, 2] / x[:, 2].sum()
+    xy = np.ascontiguousarray(x[:, :2])
+    # Protect dense catchments with loops. A lightly populated periphery
+    # can use a limited number of terminal branches. Every peak is served.
+    nearby = cKDTree(xy).query_ball_point(p, 2.0)
+    tail = np.percentile([pop[hood].sum() for hood in nearby], 15)
+    volume = x[:, 2].sum()
+    sparse = np.clip(1.0 - tail / 0.0046, 0.0, 1.0)
+    modest = np.clip((8.0e6 - volume) / 3.2e6, 0.1, 1.0)
+    margin = min(0.216, 0.008 + 0.57 * sparse * (0.18 + 0.82 * modest))
+    goal = _coverage(xy, x[:, 2])
+    urban = float(np.clip((goal - 0.67) / 0.115, 0.0, 1.0))
+    # Long transfers in sparsely settled areas buy little accessibility.
+    # Relax directness modestly if few residents need an outer terminal.
+    isolation = float(np.clip((0.0047 - tail) / 0.0033, 0.0, 1.0))
+    scale = float(np.clip((6.5e6 - volume) / 3.3e6, 0.0, 1.0))
+    radial = max(0.0, 1.0 - urban)
+    margin = min(margin, 0.195 - 0.092 * urban)
+    margin = max(margin, (0.027 + 0.065 * scale) * radial)
+    if volume >= 10.0e6:
+        margin = min(margin, 0.010)
+    direct = (
+        1.359 + 0.25 * margin - 0.018 * urban + (0.018 + 0.035 * scale + 0.021 * isolation) * radial
+    )
+    mix = _service_mix(xy, x[:, 2])
+    margin = max(margin, 0.109 * mix)
+    direct += mix * (0.089 - 0.024 * urban)
+    # Build more than one backbone. An inexpensive trunk sometimes needs
+    # too many feeder kilometres, so compare the *finished* alignments.
+    length = math.inf
+    for price in (0.27, 0.79, 1.31, 0.06, 0.52, 1.82):
+        edges = _backbone(p, xy, pop, 3, 125000, direct, price, margin)
+        back = p[edges].reshape((-1, 4))
+        shared = _share(p, edges, margin, 0.042 - 0.018 * urban)
+        for tracks, subsidy, fixed in (
+            (back, 0.22, 0.16),
+            (back, 0.57, 0.052),
+            (shared, 0.43, 0.074),
+        ):
+            net = _extend(p, xy, pop, _align(tracks, xy, pop, 0.020, subsidy), goal, fixed)
+            net = _prune(p, xy, pop, net, goal)
+            distance = _mileage(net)
+            if distance < length:
+                best, length = net, distance
+    return _lastmile(city, _corridor(city, _balance(city, _polish(city, refine(city, best)))))
+
+
+def _loop_reach(xy, m):
     # Estimate feasible service at the scale of a short commute. Blend a
     # compactness proxy with local density, leaving a margin for transfers.
     mass = float(m.sum())
@@ -558,7 +1132,7 @@ def _coverage(xy, m):
     return float(np.clip(0.68 * volume + 0.32 * density, 0.515, 0.762))
 
 
-def design(city):
+def _loop_plan(city):
     x = np.asarray(city["people"], dtype=float)
     p = np.asarray(city["peaks"], dtype=float)
     if len(p) <= 2:
@@ -578,18 +1152,91 @@ def design(city):
     modest = np.clip((8.0e6 - volume) / 3.2e6, 0.1, 1.0)
     margin = min(0.216, 0.008 + 0.57 * sparse * (0.18 + 0.82 * modest))
     direct = 1.357 + 0.28 * margin
-    goal = _coverage(xy, x[:, 2])
+    goal = _loop_reach(xy, x[:, 2])
     # Build more than one backbone. An inexpensive trunk sometimes needs
     # too many feeder kilometres, so compare the *finished* alignments.
     length = math.inf
     for price in (0.27, 0.79, 1.31):
         edges = _backbone(p, xy, pop, 3, 125000, direct, price, margin)
         back = p[edges].reshape((-1, 4))
-        net = _extend(p, xy, pop, _align(back, xy, pop), goal)
+        net = _extend(p, xy, pop, _align(back, xy, pop), goal, min_branch=0.14)
         distance = sum(math.dist(net["nodes"][a], net["nodes"][b]) for a, b in net["links"])
         if distance < length:
             best, length = net, distance
     return best
+
+
+def _catchment(plan, xy, pop):
+    nodes = np.asarray(plan["nodes"], float)
+    tracks = nodes[np.asarray(plan["links"])].reshape((-1, 4))
+    gap = np.full(len(xy), 1.0e6)
+    tmp = np.empty_like(xy)
+    owner = np.empty(len(xy), np.int64)
+    for i in range(len(tracks)):
+        _nearest(xy, tracks, gap, tmp, owner, i)
+    return pop[gap <= 0.999**2].sum()
+
+
+def _exchange(city, main, alternate):
+    """Compare a loop-first and a coverage-first design at equal access."""
+    x = np.asarray(city["people"], dtype=float)
+    p = np.asarray(city["peaks"], dtype=float)
+    xy = np.ascontiguousarray(x[:, :2])
+    pop = x[:, 2] / x[:, 2].sum()
+    target = _catchment(main, xy, pop)
+
+    # A cheaper trunk may use more feeder mileage, and a longer trunk
+    # sometimes pays for itself in shorter spurs. Compare complete designs.
+    def serve(net):
+        if _catchment(net, xy, pop) < target - 1.0e-9:
+            nodes = np.asarray(net["nodes"], float)
+            lines = nodes[np.asarray(net["links"])].reshape((-1, 4))
+            net = _extend(p, xy, pop, lines, target, 0.062)
+        return _prune(p, xy, pop, net, target - 1.0e-9)
+
+    first = serve(main)
+    second = serve(alternate)
+    best = first
+    for proposal in (second, first):
+        if _catchment(proposal, xy, pop) + 1.0e-8 < target:
+            continue
+        if _mileage(proposal) < _mileage(best):
+            best = proposal
+        if _mileage(proposal) > 1.12 * _mileage(best):
+            continue
+        trial = _tidy(p, xy, pop, proposal, target, 0.48, slack=0.0)
+        if _mileage(trial) < _mileage(best) and _catchment(trial, xy, pop) + 1.0e-8 >= target:
+            best = trial
+    return best
+
+
+def _continuity(city, net):
+    """Keep basic service in large commuter belts with many modest centres."""
+    if len(city["peaks"]) < 3:
+        return net
+    x = np.asarray(city["people"], dtype=float)
+    p = np.asarray(city["peaks"], dtype=float)
+    xy = np.ascontiguousarray(x[:, :2])
+    pop = x[:, 2] / x[:, 2].sum()
+    # The effective number of occupied cells measures how far ridership
+    # is distributed. In a spread-out belt, building only to the most
+    # productive stops can overlook whole groups of smaller towns.
+    extent = 1.0 / float(pop @ pop)
+    belt = np.clip((extent - 1500.0) / 700.0, 0.0, 1.0)
+    service = 0.61 + 0.03 * belt - 0.12 * _service_mix(xy, x[:, 2])
+    if _catchment(net, xy, pop) >= service:
+        return net
+    nodes = np.asarray(net["nodes"], float)
+    lines = nodes[np.asarray(net["links"])].reshape((-1, 4))
+    enhanced = _extend(p, xy, pop, lines, service, 0.075)
+    return _prune(p, xy, pop, enhanced, service)
+
+
+def design(city):
+    main = _corridor_plan(city)
+    if len(city["peaks"]) < 3:
+        return main
+    return _continuity(city, _exchange(city, main, _loop_plan(city)))
 
 
 if __name__ == "__main__":
