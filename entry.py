@@ -17,6 +17,7 @@ from itertools import pairwise
 import numpy as np
 from numba import njit
 from scipy.sparse.csgraph import minimum_spanning_tree
+from scipy.optimize import minimize
 from scipy.spatial import cKDTree
 from scipy.spatial.distance import cdist
 
@@ -506,10 +507,7 @@ def _bend(back, xy, pop, nbr, w, extra):
                             continue
                         h = 0.035 * off
                         more = (
-                            math.hypot(d * left, h)
-                            + (right - left) * d
-                            + math.hypot(d * (1 - right), h)
-                            - d
+                            math.hypot(d * left, h) + (right - left) * d + math.hypot(d * (1 - right), h) - d
                         )
                         if more > extra * d:
                             continue
@@ -596,9 +594,7 @@ def _coverage(xy, m):
     premium = max(0.028 * inner_riders, 0.047 * wide)
     transfer = 0.008 * np.clip(1.0 - abs(goal - 0.69) / 0.068, 0.0, 1.0)
     aim = np.clip(
-        goal + cushion + transfer + premium * (1.0 - np.clip((goal - 0.77) / 0.04, 0.0, 1.0)),
-        0.618,
-        0.818,
+        goal + cushion + transfer + premium * (1.0 - np.clip((goal - 0.77) / 0.04, 0.0, 1.0)), 0.618, 0.818
     )
     # A relaxed target is reserved for areas where extending the catchment
     # takes an unusually high number of route-kilometres.
@@ -708,9 +704,7 @@ def _adjust(mesh, xy, pop, costs, slack, offsets):
             limit = 0.0
             if chain >= 0:
                 a, b = adj[u, 0], adj[u, 1]
-                limit = math.hypot(x - loc[a, 0], y - loc[a, 1]) + math.hypot(
-                    x - loc[b, 0], y - loc[b, 1]
-                )
+                limit = math.hypot(x - loc[a, 0], y - loc[a, 1]) + math.hypot(x - loc[b, 0], y - loc[b, 1])
             # Count existing passes. Look only at households that could
             # benefit or lose when one of the incident segments moves.
             maxdist = 0.0
@@ -731,9 +725,7 @@ def _adjust(mesh, xy, pop, costs, slack, offsets):
                 a, b = adj[u, 0], adj[u, 1]
                 ax, ay = loc[a]
                 dx, dy = loc[b, 0] - ax, loc[b, 1] - ay
-                f = min(
-                    1.0, max(0.0, ((x - ax) * dx + (y - ay) * dy) / max(dx * dx + dy * dy, 1.0e-15))
-                )
+                f = min(1.0, max(0.0, ((x - ax) * dx + (y - ay) * dy) / max(dx * dx + dy * dy, 1.0e-15)))
                 choices[idx, 0], choices[idx, 1] = ax + f * dx, ay + f * dy
                 idx += 1
             for j in range(len(offsets)):
@@ -1065,6 +1057,22 @@ def _lastmile(city, net):
     return trial
 
 
+def _offcentre(city):
+    """A displaced urban core may put the network's busiest stops at its edge."""
+    nodes = np.asarray(city["peaks"], float)
+    if len(nodes) < 3:
+        return False
+    people = np.asarray(city["people"], float)
+    xy = np.ascontiguousarray(people[:, :2])
+    mass = people[:, 2]
+    radius = 10.0
+    local = float(mass[(xy * xy).sum(axis=1) <= radius**2].sum())
+    choices = np.vstack((nodes, xy[np.argsort(-mass, kind="stable")[:70]]))
+    served = [float(mass[g].sum()) for g in cKDTree(xy).query_ball_point(choices, radius)]
+    i = int(np.argmax(served))
+    return served[i] > 2.0 * local and np.linalg.norm(choices[i]) > radius
+
+
 def _corridor_plan(city):
     x = np.asarray(city["people"], dtype=float)
     p = np.asarray(city["peaks"], dtype=float)
@@ -1095,24 +1103,23 @@ def _corridor_plan(city):
     margin = max(margin, (0.027 + 0.065 * scale) * radial)
     if volume >= 10.0e6:
         margin = min(margin, 0.010)
-    direct = (
-        1.359 + 0.25 * margin - 0.018 * urban + (0.018 + 0.035 * scale + 0.021 * isolation) * radial
-    )
+    direct = 1.359 + 0.25 * margin - 0.018 * urban + (0.018 + 0.035 * scale + 0.021 * isolation) * radial
     mix = _service_mix(xy, x[:, 2])
     margin = max(margin, 0.109 * mix)
     direct += mix * (0.089 - 0.024 * urban)
     # Build more than one backbone. An inexpensive trunk sometimes needs
     # too many feeder kilometres, so compare the *finished* alignments.
+    # A peripheral station can be far from the dominant urban core. In
+    # that case keep the same reliability budget for the whole belt.
+    if _offcentre(city):
+        margin = min(margin, 0.012)
+        direct = min(direct, 1.36)
     length = math.inf
     for price in (0.27, 0.79, 1.31, 0.06, 0.52, 1.82):
         edges = _backbone(p, xy, pop, 3, 125000, direct, price, margin)
         back = p[edges].reshape((-1, 4))
         shared = _share(p, edges, margin, 0.042 - 0.018 * urban)
-        for tracks, subsidy, fixed in (
-            (back, 0.22, 0.16),
-            (back, 0.57, 0.052),
-            (shared, 0.43, 0.074),
-        ):
+        for tracks, subsidy, fixed in ((back, 0.22, 0.16), (back, 0.57, 0.052), (shared, 0.43, 0.074)):
             net = _extend(p, xy, pop, _align(tracks, xy, pop, 0.020, subsidy), goal, fixed)
             net = _prune(p, xy, pop, net, goal)
             distance = _mileage(net)
@@ -1155,6 +1162,11 @@ def _loop_plan(city):
     goal = _loop_reach(xy, x[:, 2])
     # Build more than one backbone. An inexpensive trunk sometimes needs
     # too many feeder kilometres, so compare the *finished* alignments.
+    # A peripheral station can be far from the dominant urban core. In
+    # that case keep the same reliability budget for the whole belt.
+    if _offcentre(city):
+        margin = min(margin, 0.012)
+        direct = min(direct, 1.36)
     length = math.inf
     for price in (0.27, 0.79, 1.31):
         edges = _backbone(p, xy, pop, 3, 125000, direct, price, margin)
@@ -1232,11 +1244,308 @@ def _continuity(city, net):
     return _prune(p, xy, pop, enhanced, service)
 
 
-def design(city):
+def _base_plan(city):
     main = _corridor_plan(city)
     if len(city["peaks"]) < 3:
         return main
     return _continuity(city, _exchange(city, main, _loop_plan(city)))
+
+
+def _outlying_core(city, plan):
+    raw = np.asarray(city["people"], float)
+    p = np.asarray(city["peaks"], float)
+    if len(p) < 3 or not plan["links"]:
+        return plan
+    xy = np.ascontiguousarray(raw[:, :2])
+    m = raw[:, 2]
+    pop = m / m.sum()
+    radius = 10.0
+    central = float(pop[(xy * xy).sum(axis=1) <= radius**2].sum())
+    # Is the map centre a reasonable representative of local density? A
+    # stronger urban centre may be inside the same commuter belt, well
+    # away from the origin. Test hubs and dense residential cells alike.
+    alternatives = np.vstack((p, xy[np.argsort(-m, kind="stable")[:70]]))
+    counts = np.asarray([pop[g].sum() for g in cKDTree(xy).query_ball_point(alternatives, radius)])
+    j = int(counts.argmax())
+    if counts[j] <= 1.5 * central or np.linalg.norm(alternatives[j]) <= radius:
+        return plan
+    current = _catchment(plan, xy, pop)
+    local = _coverage(xy - alternatives[j], m)
+    # Substantial disagreement only. Keep already generous service when
+    # the expected gain in access is small.
+    # If the two 10 km catchments do not even overlap, the centre
+    # understates demand more often. Require twice the local population
+    # as independent support before accepting a smaller discrepancy.
+    disjoint = counts[j] > 2.0 * central and np.linalg.norm(alternatives[j]) >= 2.0 * radius
+    tolerance = 0.075 if disjoint else 0.15
+    if current + tolerance >= local:
+        return plan
+    goal = min(0.84 if disjoint else 0.81, local + 0.04)
+    orig = _mileage(plan)
+    pieces = np.asarray(plan["nodes"], float)[np.asarray(plan["links"])].reshape((-1, 4))
+    best = plan
+    length = float("inf")
+    for cost in (0.06, 0.18):
+        net = _extend(p, xy, pop, pieces, goal, cost, 0.032)
+        net = _prune(p, xy, pop, net, goal)
+        for q in (net, _tidy(p, xy, pop, net, goal, 0.46, 0.0)):
+            km = _mileage(q)
+            if km < length and km <= 1.75 * orig and _catchment(q, xy, pop) >= goal - 1.0e-6:
+                best, length = q, km
+    return best
+
+
+def _safety(net):
+    """Record actual travel and share of track at risk, independently of counted stops."""
+    from scipy.sparse import csr_matrix
+    from scipy.sparse.csgraph import dijkstra
+    import math
+
+    pts = net["nodes"]
+    hubs = net["peaks"]
+    edges = net["links"]
+    n = len(pts)
+    adj = [[] for _ in pts]
+    lengths = []
+    for j, (a, b) in enumerate(edges):
+        adj[a].append((b, j))
+        adj[b].append((a, j))
+        lengths.append(math.dist(pts[a], pts[b]))
+    start = hubs[0]
+    enter = [0] * n
+    enter[start] = 1
+    low = enter.copy()
+    bits = [0] * n
+    for j, a in enumerate(hubs):
+        bits[a] |= 1 << j
+    full = (1 << len(hubs)) - 1
+    frames = [(start, -1, iter(adj[start]))]
+    seq = 1
+    exposed = {}
+    total = math.fsum(lengths)
+    while frames:
+        here, via, arcs = frames[-1]
+        for child, k in arcs:
+            if k == via:
+                continue
+            if enter[child]:
+                low[here] = min(low[here], enter[child])
+                continue
+            seq += 1
+            enter[child] = low[child] = seq
+            frames.append((child, k, iter(adj[child])))
+            break
+        else:
+            frames.pop()
+            if frames:
+                up = frames[-1][0]
+                below = bits[here]
+                bits[up] |= below
+                if low[here] > enter[up] and 0 < below < full:
+                    exposed[below] = exposed.get(below, 0.0) + lengths[via] / total
+                low[up] = min(low[up], low[here])
+    if bits[start] != full or seq != n:
+        return None
+    frm, to = np.asarray(edges, dtype=np.int64).T
+    graph = csr_matrix((lengths, (frm, to)), shape=(n, n))
+    times = dijkstra(graph, indices=np.array(hubs), directed=False)[:, hubs]
+    return times, exposed
+
+
+def _walks(loc, edges, people):
+    # Rebuild the prescribed observation grid. Each sampled track point is
+    # attached to two adjacent vertices with a fixed interpolation weight.
+    a, b = edges.T
+    span = np.linalg.norm(loc[a] - loc[b], axis=1)
+    num = np.maximum(1, (span / 0.05).astype(int))
+    which = np.repeat(np.arange(len(a)), num + 1)
+    idx = np.arange(len(which)) - (np.cumsum(num + 1) - num - 1)[which]
+    t = idx / num[which]
+    knots = loc[a[which]] + (loc[b[which]] - loc[a[which]]) * t[:, None]
+    dist, nearest = cKDTree(knots).query(people)
+    return dist, which[nearest], t[nearest]
+
+
+def _smooth(loc, edges, free, chains, residents, keep, rounds=3):
+    a, b = edges.T
+    count = len(loc)
+
+    def norm(d):
+        return np.sqrt(np.einsum("ij,ij->i", d, d) + 1.0e-18)
+
+    init = norm(loc[a] - loc[b])
+    groups = chains.max() + 1
+    caps = np.bincount(chains, weights=init)
+    peers = np.r_[a, b]
+
+    def pull(idx, f):
+        return np.column_stack([np.bincount(idx, weights=z, minlength=count) for z in f.T])
+
+    pts = residents[keep]
+    x = loc.copy()
+    for turn in range(rounds):
+        # Pick a nearby point of track for each currently served home. Its
+        # original segment fraction stays fixed during this convex subproblem.
+        distances, k, t = _walks(x, edges, pts)
+        ia, ib = a[k], b[k]
+        dx = x[ib] - x[ia]
+        t = np.clip(
+            np.einsum("ij,ij->i", pts - x[ia], dx) / (np.einsum("ij,ij->i", dx, dx) + 1.0e-20), 0.0, 1.0
+        )[:, None]
+        body = np.r_[ia, ib]
+        fac = np.r_[1.0 - t, t]
+        # Reserve room for resampling a 50-m grid. Retain vertices that
+        # served people on the boundary, then check again with the true grid.
+        clearance = np.where((t[:, 0] < 1.0e-10) | (t[:, 0] > 1.0 - 1.0e-10), 0.99996, 0.99925)
+
+        def value(vector):
+            x[free] = vector.reshape(-1, 2)
+            d = x[a] - x[b]
+            km = norm(d)
+            acc = np.bincount(chains, weights=km, minlength=groups)
+            over = np.maximum(acc - caps, 0.0)
+            over[0] = 0.0  # feeder trees have no through traffic
+            price = 1.0 + weight * over[chains]
+            f = d * (price / km)[:, None]
+            grad = pull(peers, np.r_[f, -f])
+            gap = x[ia] + t * (x[ib] - x[ia]) - pts
+            walk = norm(gap)
+            outside = np.maximum(walk - clearance, 0.0)
+            push = gap * (weight * outside / walk)[:, None]
+            grad += pull(body, fac * np.r_[push, push])
+            obj = km.sum() + 0.5 * weight * (outside @ outside + over @ over)
+            return obj, grad[free].ravel()
+
+        for weight, steps in ((70.0, 75), (2600.0, 75), (120000.0, 120)):
+            res = minimize(
+                value,
+                x[free].ravel(),
+                method="L-BFGS-B",
+                jac=True,
+                bounds=[(-30.49, 30.49)] * (2 * len(free)),
+                options={"maxiter": steps, "ftol": 1.0e-13, "gtol": 1.0e-8, "maxcor": 8},
+            )
+            x[free] = res.x.reshape(-1, 2)
+        yield x.copy()
+
+
+def _joint(city, net):
+    if len(net["peaks"]) < 3:
+        return net
+    points, edges, free, deg, adj, track, spans = _flexible(net, len(net["peaks"]), spacing=1.0e8)
+    if len(free) == 0:
+        return net
+    # A non-anchor with some through traffic can also host a dangling
+    # platform. Only label edges to the two through neighbours.
+    groups = np.zeros(len(edges), dtype=int)
+    for j, (a, b) in enumerate(edges):
+        for h, k in ((a, b), (b, a)):
+            if track[h] >= 0 and k in adj[h, :2]:
+                groups[j] = track[h] + 1
+                break
+    people = np.asarray(city["people"], float)[:, :2]
+    baseline = _safety(net)
+    if baseline is None:
+        return net
+    tm, risks = baseline
+    keep = _walks(points, edges, people)[0] <= 1.0
+    if not np.any(keep):
+        return net
+    best = net
+    length = np.linalg.norm(points[edges[:, 0]] - points[edges[:, 1]], axis=1).sum()
+    for x in _smooth(points, edges, free, groups, people, keep):
+        for ratio in (1.0, 0.94, 0.68, 0.36, 0.12):
+            loc = points + (x - points) * ratio
+            sizes = np.linalg.norm(loc[edges[:, 0]] - loc[edges[:, 1]], axis=1)
+            dist = sizes.sum()
+            if dist >= length - 1.0e-6:
+                break
+            if sizes.min() < 1.0e-7:
+                continue
+            if np.any(_walks(loc, edges, people[keep])[0] > 1.0):
+                continue
+            trial = dict(nodes=loc.tolist(), links=net["links"], peaks=net["peaks"])
+            test = _safety(trial)
+            if test is None:
+                continue
+            now, cuts = test
+            # Bound detour and cut-share deterioration for any selection
+            # of served hubs. This bound is for development, not a claim of
+            # strict dominance. Reject disconnected or collapsed networks.
+            if np.any(now > tm + 1.0e-4):
+                continue
+            if sum(max(0.0, val - risks.get(k, 0.0)) for k, val in cuts.items()) > 0.0015:
+                continue
+            best, length = trial, dist
+            break
+    return best
+
+
+def _access(net, xy, pop):
+    sites = np.ascontiguousarray(net["nodes"], float)
+    links = np.asarray(net["links"], np.int64)
+    return float(pop[_walks(sites, links, xy)[0] <= 1.0].sum())
+
+
+def _rebalance(city, net):
+    x = np.asarray(city["people"], float)
+    xy = np.ascontiguousarray(x[:, :2])
+    pop = x[:, 2] / x[:, 2].sum()
+    p = np.array(city["peaks"], float)
+    if len(p) < 3 or net["peaks"] != list(range(len(p))):
+        return net
+    initial = _safety(net)
+    if initial is None:
+        return net
+    tm, risk = initial
+    goal = _access(net, xy, pop)
+    if goal > 0.97:
+        return net
+    best, km = net, _mileage(net)
+
+    def keep(q):
+        nonlocal best, km
+        length = _mileage(q)
+        if not length + 1.0e-5 < km:
+            return
+        if _access(q, xy, pop) < goal - 1.0e-10:
+            return
+        safety = _safety(q)
+        if safety is None:
+            return
+        t, e = safety
+        if np.any(t > tm + 1.0e-4):
+            return
+        if sum(max(0.0, v - risk.get(k, 0.0)) for k, v in e.items()) > 0.0008:
+            return
+        best, km = q, length
+
+    # A complete rebuild wastes existing good feeder alignments. Instead
+    # detach only the most expensive limbs, reconsider previously unserved
+    # cells, then let the connection slide along its parent alignment.
+    for budget, charge, reach in (
+        (0.012, 0.011, 0.007),
+        (0.032, 0.026, 0.012),
+        (0.073, 0.064, 0.02),
+        (0.132, 0.15, 0.04),
+    ):
+        frame = _prune(p, xy, pop, best, goal - budget)
+        if len(frame["links"]) >= len(best["links"]):
+            continue
+        back = np.asarray(frame["nodes"], float)[np.asarray(frame["links"])].reshape((-1, 4))
+        case = _extend(p, xy, pop, back, goal, charge, reach)
+        case = _prune(p, xy, pop, case, goal - 1.0e-10)
+        keep(case)
+        if _mileage(case) < km * 1.025:
+            keep(_tidy(p, xy, pop, case, goal, 0.43, 0.0))
+    for factor in (0.34, 0.53, 0.70, 1.0):
+        keep(_tidy(p, xy, pop, best, goal, factor, 0.0))
+    keep(_joint(city, best))
+    return best
+
+
+def design(city):
+    return _rebalance(city, _outlying_core(city, _base_plan(city)))
 
 
 if __name__ == "__main__":
